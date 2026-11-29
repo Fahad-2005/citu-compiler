@@ -1,3 +1,4 @@
+#include "../include/irgen.h"
 #include "../include/lexer.h"
 #include "../include/parser.h"
 #include "../include/semantic.h"
@@ -52,6 +53,7 @@ int main(int argc, char* argv[]) {
     string tokOutputPath = "build/" + baseName + ".tok";
     string astOutputPath = "build/" + baseName + ".ast";
     string symOutputPath = "build/" + baseName + ".sym";
+    string irOutputPath  = "build/" + baseName + ".ir";
 
     ASTNode* astRoot = nullptr;
 
@@ -87,6 +89,17 @@ int main(int argc, char* argv[]) {
             return 1;
         }
         cout << "[Semantic] Verified types & wrote symbol table -> " << symOutputPath << "\n";
+
+        // Stage 4: Intermediate Code Generation (1-to-1 TAC)
+        IRGenerator irGen;
+        IRModule irModule = irGen.generateProgram(astRoot);
+
+        if (!irModule.writeIRToFile(irOutputPath)) {
+            delete astRoot;
+            cerr << "Error: Failed to write IR file '" << irOutputPath << "'\n";
+            return 1;
+        }
+        cout << "[CodeGen1] Generated " << irModule.size() << " TAC instructions -> " << irOutputPath << "\n";
 
         delete astRoot;
     } catch (const exception& ex) {
