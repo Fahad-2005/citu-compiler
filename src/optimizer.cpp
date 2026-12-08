@@ -38,6 +38,10 @@ unordered_map<string, int> IROptimizer::countTempUses(const vector<TACInstr>& in
     return uses;
 }
 
+// ============================================================================
+// OPTIMIZER 1: Local Basic-Block Passes
+// ============================================================================
+
 // Pass 1: Constant Folding, Algebraic Identities & Strength Reduction
 void IROptimizer::foldConstantsAndAlgebra(vector<TACInstr>& instrs) {
     for (TACInstr& ins : instrs) {
@@ -111,15 +115,13 @@ void IROptimizer::propagateCopiesAndCSE(vector<TACInstr>& instrs) {
             continue;
         }
 
-        // Substitute copied operands
         if (copies.count(ins.arg1)) ins.arg1 = copies[ins.arg1];
         if (copies.count(ins.arg2)) ins.arg2 = copies[ins.arg2];
 
-        // Check for Common Subexpression (binary arithmetic/relational ops)
         bool isBinaryExpr = (ins.op >= IR_ADD && ins.op <= IR_NEQ);
         string a1 = ins.arg1, a2 = ins.arg2;
         if (ins.op == IR_ADD || ins.op == IR_MUL || ins.op == IR_EQ || ins.op == IR_NEQ) {
-            if (a1 > a2) swap(a1, a2); // Commutative normalization (a + b == b + a)
+            if (a1 > a2) swap(a1, a2);
         }
 
         bool reusedCSE = false;
@@ -133,12 +135,10 @@ void IROptimizer::propagateCopiesAndCSE(vector<TACInstr>& instrs) {
             }
         }
 
-        // Invalidate stale mappings when a destination variable is written
         if (!ins.result.empty() && ins.op != IR_ARRAY_STORE && ins.op != IR_PARAM) {
             invalidateVar(ins.result);
         }
 
-        // Record new copy or available expression
         if (ins.op == IR_ASSIGN && ins.result != ins.arg1) {
             copies[ins.result] = ins.arg1;
         } else if (isBinaryExpr && !reusedCSE && ins.result != a1 && ins.result != a2) {
@@ -177,26 +177,138 @@ void IROptimizer::foldSingleUseTemps(vector<TACInstr>& instrs) {
     instrs = out;
 }
 
-// Optimizer 1: Local basic-block optimizations
+// ============================================================================
+// OPTIMIZER 2: Control-Flow & Dead-Code Elimination Passes
+// ============================================================================
+
+// Pass 4: Delete unreachable instructions after 'goto' or 'return' until next label
+void IROptimizer::removeUnreachableCode(vector<TACInstr>& instrs) {
+    vector<TACInstr> out;
+    bool unreachable = false;
+
+    for (const TACInstr& ins : instrs) {
+        if (ins.op == IR_LABEL || ins.op == IR_FUNC_BEGIN || ins.op == IR_FUNC_END) {
+            unreachable = false;
+        }
+        if (!unreachable) {
+            out.push_back(ins);
+        }
+        if (ins.op == IR_GOTO || ins.op == IR_RETURN) {
+            unreachable = true;
+        }
+    }
+
+    instrs = out;
+}
+
+unordered_set<string> IROptimizer::findCrossBlockTemps(const vector<vector<TACInstr>>& blocks) {
+    unordered_map<string, int> defBlock;
+    unordered_set<string> crossBlock;
+
+    for (size_t b = 0; b < blocks.size(); b++) {
+        int bi = static_cast<int>(b);
+        for (const TACInstr& ins : blocks[b]) {
+            if (isTemp(ins.result) && ins.op != IR_ARRAY_STORE) {
+                if (defBlock.count(ins.result) && defBlock[ins.result] != bi) {
+                    crossBlock.insert(ins.result);
+                }
+                defBlock[ins.result] = bi;
+            }
+        }
+    }
+
+    for (size_t b = 0; b < blocks.size(); b++) {
+        int bi = static_cast<int>(b);
+        for (const TACInstr& ins : blocks[b]) {
+            if (isTemp(ins.arg1) && defBlock.count(ins.arg1) && defBlock[ins.arg1] != bi) {
+                crossBlock.insert(ins.arg1);
+            }
+            if (isTemp(ins.arg2) && defBlock.count(ins.arg2) && defBlock[ins.arg2] != bi) {
+                crossBlock.insert(ins.arg2);
+            }
+        }
+    }
+
+    return crossBlock;
+}
+
+// Pass 5: Backward Liveness Dead-Code Elimination (removes unused temp writes)
+void IROptimizer::eliminateDeadTemps(vector<TACInstr>& instrs) {
+    vector<vector<TACInstr>> blocks;
+    vector<TACInstr> cur;
+
+    for (const TACInstr& ins : instrs) {
+        if ((ins.op == IR_LABEL || ins.op == IR_FUNC_BEGIN || ins.op == IR_FUNC_END) && !cur.empty()) {
+            blocks.push_back(cur);
+            cur.clear();
+        }
+        cur.push_back(ins);
+        if (ins.op == IR_GOTO || ins.op == IR_IF_FALSE || ins.op == IR_RETURN || ins.op == IR_FUNC_END) {
+            blocks.push_back(cur);
+            cur.clear();
+        }
+    }
+    if (!cur.empty()) blocks.push_back(cur);
+
+    unordered_set<string> crossBlock = findCrossBlockTemps(blocks);
+    vector<TACInstr> out;
+
+    for (const vector<TACInstr>& blk : blocks) {
+        unordered_set<string> live;
+        vector<TACInstr> kept;
+
+        for (int i = static_cast<int>(blk.size()) - 1; i >= 0; i--) {
+            const TACInstr& ins = blk[i];
+            bool writesTemp = isTemp(ins.result) && ins.op != IR_ARRAY_STORE && ins.op != IR_CALL;
+
+            if (writesTemp && !live.count(ins.result) && !crossBlock.count(ins.result)) {
+                continue; // Dead temporary assignment
+            }
+
+            if (writesTemp) live.erase(ins.result);
+            if (isTemp(ins.arg1)) live.insert(ins.arg1);
+            if (isTemp(ins.arg2)) live.insert(ins.arg2);
+            if (ins.op == IR_ARRAY_STORE && isTemp(ins.result)) live.insert(ins.result);
+
+            kept.push_back(ins);
+        }
+
+        for (int i = static_cast<int>(kept.size()) - 1; i >= 0; i--) {
+            out.push_back(kept[i]);
+        }
+    }
+
+    instrs = out;
+}
+
+// ============================================================================
+// PUBLIC PIPELINE ENTRY POINTS
+// ============================================================================
+
 IRModule IROptimizer::optimize1(const IRModule& input) const {
     vector<TACInstr> instrs = input.getInstructions();
 
     foldConstantsAndAlgebra(instrs);
     propagateCopiesAndCSE(instrs);
     foldSingleUseTemps(instrs);
-    foldConstantsAndAlgebra(instrs); // Fold any constants exposed by copy propagation
+    foldConstantsAndAlgebra(instrs);
 
     IRModule out;
     for (const TACInstr& ins : instrs) out.emit(ins);
     return out;
 }
 
-// Optimizer 2: Control-flow & dead-code optimizations (added on Days 3-4)
 IRModule IROptimizer::optimize2(const IRModule& opt1Input) const {
-    return opt1Input;
+    vector<TACInstr> instrs = opt1Input.getInstructions();
+
+    removeUnreachableCode(instrs);
+    eliminateDeadTemps(instrs);
+
+    IRModule out;
+    for (const TACInstr& ins : instrs) out.emit(ins);
+    return out;
 }
 
-// Combined pipeline helper
 IRModule IROptimizer::optimize(const IRModule& input) const {
     IRModule afterOpt1 = optimize1(input);
     return optimize2(afterOpt1);
