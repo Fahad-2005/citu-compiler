@@ -1,42 +1,36 @@
-#ifndef OPTIMIZER_H
-#define OPTIMIZER_H
+#ifndef LEXER_H
+#define LEXER_H
 
-#include "ir.h"
+#include "token.h"
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 using namespace std;
 
-class IROptimizer {
+class Lexer {
 private:
-    struct AvailExpr {
-        TACOp op;
-        string arg1;
-        string arg2;
-        string holder;
-    };
+    string source;
+    size_t pos;
+    int line;
+    int column;
+    unordered_map<string, TokenType> keywords;
 
-    static bool isTemp(const string& op);
-    static bool isIntLiteral(const string& op, int& val);
-    static bool isBlockBoundary(const TACInstr& ins);
-    static unordered_map<string, int> countTempUses(const vector<TACInstr>& instrs);
+    void initKeywords();
+    bool isAtEnd() const;
+    char peek(size_t offset = 0) const;
+    char advance();
 
-    // Optimizer 1 passes (Local basic-block optimizations)
-    static void foldConstantsAndAlgebra(vector<TACInstr>& instrs);
-    static void propagateCopiesAndCSE(vector<TACInstr>& instrs);
-    static void foldSingleUseTemps(vector<TACInstr>& instrs);
-
-    // Optimizer 2 passes (Control-flow & dead-code elimination)
-    static void removeUnreachableCode(vector<TACInstr>& instrs);
-    static unordered_set<string> findCrossBlockTemps(const vector<vector<TACInstr>>& blocks);
-    static void eliminateDeadTemps(vector<TACInstr>& instrs);
+    void skipWhitespaceAndComments();
+    Token scanIdentifierOrKeyword();
+    Token scanNumber();
+    Token scanCharLiteral();
 
 public:
-    IRModule optimize1(const IRModule& input) const;
-    IRModule optimize2(const IRModule& opt1Input) const;
-    IRModule optimize(const IRModule& input) const;
+    Lexer(const string& src);
+
+    vector<Token> tokenize();
+    static bool writeTokensToFile(const vector<Token>& tokens, const string& outputPath);
 };
 
-#endif // OPTIMIZER_H
+#endif // LEXER_H

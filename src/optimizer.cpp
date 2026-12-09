@@ -181,7 +181,55 @@ void IROptimizer::foldSingleUseTemps(vector<TACInstr>& instrs) {
 // OPTIMIZER 2: Control-Flow & Dead-Code Elimination Passes
 // ============================================================================
 
-// Pass 4: Delete unreachable instructions after 'goto' or 'return' until next label
+// Pass 4: Constant Branch Folding, Fallthrough Jump Removal & Unused Label Cleanup
+void IROptimizer::foldConstantBranchesAndJumps(vector<TACInstr>& instrs) {
+    // Step 1: Fold constant conditions in ifFalse
+    vector<TACInstr> folded;
+    for (const TACInstr& ins : instrs) {
+        int cond = 0;
+        if (ins.op == IR_IF_FALSE && isIntLiteral(ins.arg1, cond)) {
+            if (cond != 0) {
+                continue; // Condition always true -> never jump
+            } else {
+                folded.emplace_back(IR_GOTO, ins.result); // Condition always false -> always jump
+                continue;
+            }
+        }
+        folded.push_back(ins);
+    }
+
+    // Step 2: Remove jumps targeting the very next instruction (goto L0; L0:)
+    vector<TACInstr> noFallthrough;
+    for (size_t i = 0; i < folded.size(); i++) {
+        if ((folded[i].op == IR_GOTO || folded[i].op == IR_IF_FALSE) &&
+            i + 1 < folded.size() &&
+            folded[i + 1].op == IR_LABEL &&
+            folded[i + 1].result == folded[i].result) {
+            continue;
+        }
+        noFallthrough.push_back(folded[i]);
+    }
+
+    // Step 3: Remove labels that are no longer referenced by any jump
+    unordered_set<string> usedLabels;
+    for (const TACInstr& ins : noFallthrough) {
+        if (ins.op == IR_GOTO || ins.op == IR_IF_FALSE) {
+            usedLabels.insert(ins.result);
+        }
+    }
+
+    vector<TACInstr> cleaned;
+    for (const TACInstr& ins : noFallthrough) {
+        if (ins.op == IR_LABEL && !usedLabels.count(ins.result)) {
+            continue;
+        }
+        cleaned.push_back(ins);
+    }
+
+    instrs = cleaned;
+}
+
+// Pass 5: Delete unreachable instructions after 'goto' or 'return' until next label
 void IROptimizer::removeUnreachableCode(vector<TACInstr>& instrs) {
     vector<TACInstr> out;
     bool unreachable = false;
@@ -232,7 +280,7 @@ unordered_set<string> IROptimizer::findCrossBlockTemps(const vector<vector<TACIn
     return crossBlock;
 }
 
-// Pass 5: Backward Liveness Dead-Code Elimination (removes unused temp writes)
+// Pass 6: Backward Liveness Dead-Code Elimination (removes unused temp writes)
 void IROptimizer::eliminateDeadTemps(vector<TACInstr>& instrs) {
     vector<vector<TACInstr>> blocks;
     vector<TACInstr> cur;
@@ -262,7 +310,7 @@ void IROptimizer::eliminateDeadTemps(vector<TACInstr>& instrs) {
             bool writesTemp = isTemp(ins.result) && ins.op != IR_ARRAY_STORE && ins.op != IR_CALL;
 
             if (writesTemp && !live.count(ins.result) && !crossBlock.count(ins.result)) {
-                continue; // Dead temporary assignment
+                continue;
             }
 
             if (writesTemp) live.erase(ins.result);
@@ -302,7 +350,10 @@ IRModule IROptimizer::optimize2(const IRModule& opt1Input) const {
     vector<TACInstr> instrs = opt1Input.getInstructions();
 
     removeUnreachableCode(instrs);
+    foldConstantBranchesAndJumps(instrs);
+    removeUnreachableCode(instrs);
     eliminateDeadTemps(instrs);
+    foldConstantBranchesAndJumps(instrs);
 
     IRModule out;
     for (const TACInstr& ins : instrs) out.emit(ins);

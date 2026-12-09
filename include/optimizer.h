@@ -4,6 +4,7 @@
 #include "ir.h"
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 using namespace std;
@@ -22,10 +23,16 @@ private:
     static bool isBlockBoundary(const TACInstr& ins);
     static unordered_map<string, int> countTempUses(const vector<TACInstr>& instrs);
 
-    // Optimizer 1 passes
+    // Optimizer 1 passes (Local basic-block optimizations)
     static void foldConstantsAndAlgebra(vector<TACInstr>& instrs);
     static void propagateCopiesAndCSE(vector<TACInstr>& instrs);
     static void foldSingleUseTemps(vector<TACInstr>& instrs);
+
+    // Optimizer 2 passes (Control-flow & dead-code elimination)
+    static void foldConstantBranchesAndJumps(vector<TACInstr>& instrs);
+    static void removeUnreachableCode(vector<TACInstr>& instrs);
+    static unordered_set<string> findCrossBlockTemps(const vector<vector<TACInstr>>& blocks);
+    static void eliminateDeadTemps(vector<TACInstr>& instrs);
 
 public:
     IRModule optimize1(const IRModule& input) const;
