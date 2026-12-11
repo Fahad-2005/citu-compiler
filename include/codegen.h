@@ -4,8 +4,6 @@
 #include "ast.h"
 #include "ir.h"
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 using namespace std;
@@ -13,26 +11,15 @@ using namespace std;
 class CodeGenerator {
 private:
     vector<string> asmLines;
-    unordered_map<string, int> varOffsets;      // var/temp -> EBP offset (+8, -4, ...)
-    unordered_set<string> pointerParams;        // array params passed by address
-    vector<string> pendingParams;               // buffered args for right-to-left push
-    int localBytes;
-    string currentFunc;
 
     static bool isIntLiteral(const string& op, int& val);
-    static int getTypeBytes(const string& typeStr);
-
-    void collectLocals(const ASTNode* node);
-    void setupFunctionFrame(const ASTNode* funcNode, const vector<TACInstr>& instrs, size_t startIdx);
-    string formatOperand(const string& op) const;
-    void loadArrayAddress(const string& baseName, const string& byteOffsetOp);
-    void emitFusedBranch(TACOp cmpOp, const string& lhs, const string& rhs, const string& falseLabel);
+    static bool isPowerOfTwo(int val, int& shift);
+    void emit(const string& line);
+    void generateFunction(const vector<TACInstr>& funcInstrs);
 
 public:
-    CodeGenerator();
-
-    void generate(const ASTNode* astRoot, const IRModule& optIR);
+    void generate(ASTNode* root, const IRModule& ir);
     bool writeAsmToFile(const string& outputPath) const;
 };
 
-#endif 
+#endif // CODEGEN_H

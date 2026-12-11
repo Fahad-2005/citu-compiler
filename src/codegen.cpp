@@ -1,11 +1,10 @@
 #include "../include/codegen.h"
-#include "../include/symtable.h"
 #include <cctype>
 #include <fstream>
+#include <unordered_map>
+#include <unordered_set>
 
 using namespace std;
-
-CodeGenerator::CodeGenerator() : localBytes(0) {}
 
 bool CodeGenerator::isIntLiteral(const string& op, int& val) {
     if (op.empty()) return false;
@@ -14,303 +13,363 @@ bool CodeGenerator::isIntLiteral(const string& op, int& val) {
     for (; i < op.size(); i++) {
         if (!isdigit(static_cast<unsigned char>(op[i]))) return false;
     }
-    val = stoi(op);
+    try {
+        val = stoi(op);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool CodeGenerator::isPowerOfTwo(int val, int& shift) {
+    if (val <= 1 || (val & (val - 1)) != 0) return false;
+    shift = 0;
+    while ((1 << shift) < val) shift++;
     return true;
 }
 
-int CodeGenerator::getTypeBytes(const string& typeStr) {
-    int elemSize = 4;
-    string base = TypeUtils::getBaseType(typeStr);
-    if (base == "char") elemSize = 1;
-    else if (base == "int16" || base == "uint16") elemSize = 2;
-
-    if (TypeUtils::isArrayType(typeStr)) {
-        int len = TypeUtils::getArrayLength(typeStr);
-        int total = (len > 0) ? (elemSize * len) : 4;
-        return (total + 3) & ~3; // 4-byte stack alignment
-    }
-    return 4;
+void CodeGenerator::emit(const string& line) {
+    asmLines.push_back(line);
 }
 
-void CodeGenerator::collectLocals(const ASTNode* node) {
-    if (!node) return;
-    if (node->kind == NODE_VAR_DECL) {
-        int bytes = getTypeBytes(node->dataType);
-        localBytes += bytes;
-        varOffsets[node->value] = -localBytes;
-    }
-    for (const ASTNode* child : node->children) {
-        collectLocals(child);
-    }
-}
+void CodeGenerator::generateFunction(const vector<TACInstr>& funcInstrs) {
+    if (funcInstrs.empty()) return;
+    string funcName = funcInstrs[0].result;
 
-void CodeGenerator::setupFunctionFrame(const ASTNode* funcNode, const vector<TACInstr>& instrs, size_t startIdx) {
-    varOffsets.clear();
-    pointerParams.clear();
-    pendingParams.clear();
-    localBytes = 0;
+    // 1. Identify parameters (variables read before first write), local arrays, and all slots
+    unordered_set<string> written;
+    vector<string> params;
+    unordered_set<string> paramSet;
+    unordered_set<string> arrayVars;
+    vector<string> allVars;
+    unordered_set<string> seenVars;
 
-    // 1. Parameters live at [ebp+8], [ebp+12], ...
-    int paramOffset = 8;
-    if (funcNode) {
-        for (const ASTNode* child : funcNode->children) {
-            if (child->kind == NODE_PARAM) {
-                varOffsets[child->value] = paramOffset;
-                if (TypeUtils::isArrayType(child->dataType)) {
-                    pointerParams.insert(child->value);
-                }
-                paramOffset += 4;
-            } else if (child->kind == NODE_BLOCK) {
-                collectLocals(child);
-            }
+    auto registerVar = [&](const string& op) {
+        int dummy = 0;
+        if (op.empty() || isIntLiteral(op, dummy)) return;
+        if (!seenVars.count(op)) {
+            seenVars.insert(op);
+            allVars.push_back(op);
         }
-    }
+    };
 
-    // 2. Reserve 4-byte stack slots for any remaining temporaries (t0, t1, ...)
-    for (size_t i = startIdx; i < instrs.size() && instrs[i].op != IR_FUNC_END; i++) {
-        const string ops[3] = {instrs[i].result, instrs[i].arg1, instrs[i].arg2};
-        for (const string& op : ops) {
-            if (op.size() >= 2 && op[0] == 't' && isdigit(static_cast<unsigned char>(op[1]))) {
-                if (!varOffsets.count(op)) {
-                    localBytes += 4;
-                    varOffsets[op] = -localBytes;
-                }
-            }
+    auto checkRead = [&](const string& op) {
+        int dummy = 0;
+        if (op.empty() || isIntLiteral(op, dummy)) return;
+        registerVar(op);
+        bool isTemp = (op.size() >= 2 && op[0] == 't' && isdigit(static_cast<unsigned char>(op[1])));
+        if (!isTemp && !written.count(op) && !paramSet.count(op)) {
+            paramSet.insert(op);
+            params.push_back(op);
         }
-    }
-}
+    };
 
-string CodeGenerator::formatOperand(const string& op) const {
-    int val = 0;
-    if (isIntLiteral(op, val)) return to_string(val);
-
-    auto it = varOffsets.find(op);
-    if (it != varOffsets.end()) {
-        int off = it->second;
-        if (off >= 0) return "[ebp+" + to_string(off) + "]";
-        return "[ebp" + to_string(off) + "]"; // off already includes '-'
-    }
-    return "[" + op + "]"; // Global variable
-}
-
-void CodeGenerator::loadArrayAddress(const string& baseName, const string& byteOffsetOp) {
-    if (pointerParams.count(baseName)) {
-        asmLines.push_back("    mov esi, " + formatOperand(baseName));
-    } else if (varOffsets.count(baseName)) {
-        asmLines.push_back("    lea esi, " + formatOperand(baseName));
-    } else {
-        asmLines.push_back("    mov esi, OFFSET " + baseName);
-    }
-
-    int constOff = 0;
-    if (isIntLiteral(byteOffsetOp, constOff)) {
-        if (constOff != 0) asmLines.push_back("    add esi, " + to_string(constOff));
-    } else {
-        asmLines.push_back("    add esi, " + formatOperand(byteOffsetOp));
-    }
-}
-
-void CodeGenerator::emitFusedBranch(TACOp cmpOp, const string& lhs, const string& rhs, const string& falseLabel) {
-    asmLines.push_back("    mov eax, " + formatOperand(lhs));
-    asmLines.push_back("    cmp eax, " + formatOperand(rhs));
-
-    // Jump to falseLabel when condition is FALSE
-    switch (cmpOp) {
-        case IR_LT:  asmLines.push_back("    jge " + falseLabel); break;
-        case IR_LTE: asmLines.push_back("    jg " + falseLabel);  break;
-        case IR_GT:  asmLines.push_back("    jle " + falseLabel); break;
-        case IR_GTE: asmLines.push_back("    jl " + falseLabel);  break;
-        case IR_EQ:  asmLines.push_back("    jne " + falseLabel); break;
-        case IR_NEQ: asmLines.push_back("    je " + falseLabel);  break;
-        default: break;
-    }
-}
-
-void CodeGenerator::generate(const ASTNode* astRoot, const IRModule& optIR) {
-    asmLines.clear();
-    asmLines.push_back("; Citu Slightly Optimized 32-bit x86 Assembly");
-    asmLines.push_back(".386");
-    asmLines.push_back(".model flat, c\n");
-
-    // Map function names to their AST nodes for frame layout
-    unordered_map<string, const ASTNode*> funcMap;
-    if (astRoot) {
-        for (const ASTNode* child : astRoot->children) {
-            if (child->kind == NODE_FUNC_DECL) {
-                funcMap[child->value] = child;
-            }
-        }
-    }
-
-    const vector<TACInstr>& instrs = optIR.getInstructions();
-
-    for (size_t i = 0; i < instrs.size(); i++) {
-        const TACInstr& ins = instrs[i];
-
-        // Peephole Optimization: Fuse "t0 = a < b" + "ifFalse t0 goto L0"
-        if (ins.op >= IR_LT && ins.op <= IR_NEQ &&
-            i + 1 < instrs.size() &&
-            instrs[i + 1].op == IR_IF_FALSE &&
-            instrs[i + 1].arg1 == ins.result) {
-            emitFusedBranch(ins.op, ins.arg1, ins.arg2, instrs[i + 1].result);
-            i++; // Skip fused branch instruction
+    for (const TACInstr& ins : funcInstrs) {
+        if (ins.op == IR_FUNC_BEGIN || ins.op == IR_FUNC_END ||
+            ins.op == IR_LABEL || ins.op == IR_GOTO) {
             continue;
         }
 
-        switch (ins.op) {
-            case IR_FUNC_BEGIN: {
-                currentFunc = ins.result;
-                setupFunctionFrame(funcMap[currentFunc], instrs, i + 1);
-                asmLines.push_back(currentFunc + " PROC");
-                asmLines.push_back("    push ebp");
-                asmLines.push_back("    mov ebp, esp");
-                if (localBytes > 0) {
-                    asmLines.push_back("    sub esp, " + to_string(localBytes));
-                }
-                break;
-            }
-            case IR_FUNC_END: {
-                asmLines.push_back(".L_ret_" + currentFunc + ":");
-                asmLines.push_back("    mov esp, ebp");
-                asmLines.push_back("    pop ebp");
-                asmLines.push_back("    ret");
-                asmLines.push_back(currentFunc + " ENDP\n");
-                break;
-            }
-            case IR_ASSIGN: {
-                string dst = formatOperand(ins.result);
-                string src = formatOperand(ins.arg1);
-                if (dst != src) {
-                    int val = 0;
-                    if (isIntLiteral(ins.arg1, val)) {
-                        asmLines.push_back("    mov dword ptr " + dst + ", " + src);
-                    } else {
-                        asmLines.push_back("    mov eax, " + src);
-                        asmLines.push_back("    mov " + dst + ", eax");
-                    }
-                }
-                break;
-            }
-            case IR_ADD:
-            case IR_SUB: {
-                string opName = (ins.op == IR_ADD) ? "add" : "sub";
-                asmLines.push_back("    mov eax, " + formatOperand(ins.arg1));
-                asmLines.push_back("    " + opName + " eax, " + formatOperand(ins.arg2));
-                asmLines.push_back("    mov " + formatOperand(ins.result) + ", eax");
-                break;
-            }
-            case IR_MUL: {
-                asmLines.push_back("    mov eax, " + formatOperand(ins.arg1));
-                int rhs = 0;
-                // Strength reduction for powers of 2 (2, 4, 8)
-                if (isIntLiteral(ins.arg2, rhs) && (rhs == 2 || rhs == 4 || rhs == 8)) {
-                    int shift = (rhs == 2) ? 1 : (rhs == 4 ? 2 : 3);
-                    asmLines.push_back("    shl eax, " + to_string(shift));
-                } else {
-                    asmLines.push_back("    imul eax, " + formatOperand(ins.arg2));
-                }
-                asmLines.push_back("    mov " + formatOperand(ins.result) + ", eax");
-                break;
-            }
-            case IR_DIV: {
-                asmLines.push_back("    mov eax, " + formatOperand(ins.arg1));
-                asmLines.push_back("    cdq");
-                asmLines.push_back("    mov ecx, " + formatOperand(ins.arg2));
-                asmLines.push_back("    idiv ecx");
-                asmLines.push_back("    mov " + formatOperand(ins.result) + ", eax");
-                break;
-            }
-            case IR_NEG: {
-                asmLines.push_back("    mov eax, " + formatOperand(ins.arg1));
-                asmLines.push_back("    neg eax");
-                asmLines.push_back("    mov " + formatOperand(ins.result) + ", eax");
-                break;
-            }
-            case IR_LT:
-            case IR_LTE:
-            case IR_GT:
-            case IR_GTE:
-            case IR_EQ:
-            case IR_NEQ: {
-                asmLines.push_back("    mov eax, " + formatOperand(ins.arg1));
-                asmLines.push_back("    cmp eax, " + formatOperand(ins.arg2));
-                string setcc = "sete";
-                if (ins.op == IR_LT)  setcc = "setl";
-                if (ins.op == IR_LTE) setcc = "setle";
-                if (ins.op == IR_GT)  setcc = "setg";
-                if (ins.op == IR_GTE) setcc = "setge";
-                if (ins.op == IR_NEQ) setcc = "setne";
-                asmLines.push_back("    " + setcc + " al");
-                asmLines.push_back("    movzx eax, al");
-                asmLines.push_back("    mov " + formatOperand(ins.result) + ", eax");
-                break;
-            }
-            case IR_LABEL:
-                asmLines.push_back(ins.result + ":");
-                break;
-            case IR_GOTO:
-                asmLines.push_back("    jmp " + ins.result);
-                break;
-            case IR_IF_FALSE:
-                asmLines.push_back("    cmp dword ptr " + formatOperand(ins.arg1) + ", 0");
-                asmLines.push_back("    je " + ins.result);
-                break;
-            case IR_ARRAY_LOAD:
-                loadArrayAddress(ins.arg1, ins.arg2);
-                asmLines.push_back("    mov eax, [esi]");
-                asmLines.push_back("    mov " + formatOperand(ins.result) + ", eax");
-                break;
-            case IR_ARRAY_STORE: {
-                loadArrayAddress(ins.result, ins.arg1);
-                int val = 0;
-                if (isIntLiteral(ins.arg2, val)) {
-                    asmLines.push_back("    mov dword ptr [esi], " + to_string(val));
-                } else {
-                    asmLines.push_back("    mov eax, " + formatOperand(ins.arg2));
-                    asmLines.push_back("    mov [esi], eax");
-                }
-                break;
-            }
-            case IR_PARAM:
-                pendingParams.push_back(ins.arg1);
-                break;
-            case IR_CALL: {
-                // Push arguments right-to-left for cdecl ABI
-                for (int p = static_cast<int>(pendingParams.size()) - 1; p >= 0; p--) {
-                    int val = 0;
-                    if (isIntLiteral(pendingParams[p], val)) {
-                        asmLines.push_back("    push " + to_string(val));
-                    } else {
-                        asmLines.push_back("    push dword ptr " + formatOperand(pendingParams[p]));
-                    }
-                }
-                int argCount = static_cast<int>(pendingParams.size());
-                pendingParams.clear();
+        if (ins.op == IR_ARRAY_LOAD) {
+            arrayVars.insert(ins.arg1);
+            checkRead(ins.arg1);
+            checkRead(ins.arg2);
+            registerVar(ins.result);
+            written.insert(ins.result);
+            continue;
+        }
 
-                asmLines.push_back("    call " + ins.arg1);
-                if (argCount > 0) {
-                    asmLines.push_back("    add esp, " + to_string(argCount * 4));
-                }
-                if (!ins.result.empty()) {
-                    asmLines.push_back("    mov " + formatOperand(ins.result) + ", eax");
-                }
-                break;
+        if (ins.op == IR_ARRAY_STORE) {
+            arrayVars.insert(ins.result);
+            checkRead(ins.result);
+            checkRead(ins.arg1);
+            checkRead(ins.arg2);
+            continue;
+        }
+
+        if (ins.op == IR_PARAM) {
+            string arg = !ins.arg1.empty() ? ins.arg1 : ins.result;
+            checkRead(arg);
+            continue;
+        }
+
+        if (ins.op == IR_CALL) {
+            if (!ins.result.empty()) {
+                registerVar(ins.result);
+                written.insert(ins.result);
             }
-            case IR_RETURN:
-                if (!ins.arg1.empty()) {
-                    asmLines.push_back("    mov eax, " + formatOperand(ins.arg1));
-                }
-                asmLines.push_back("    jmp .L_ret_" + currentFunc);
-                break;
+            continue;
+        }
+
+        if (ins.op == IR_IF_FALSE || ins.op == IR_RETURN) {
+            checkRead(ins.arg1);
+            continue;
+        }
+
+        checkRead(ins.arg1);
+        checkRead(ins.arg2);
+        if (!ins.result.empty()) {
+            registerVar(ins.result);
+            written.insert(ins.result);
         }
     }
-    asmLines.push_back("END");
+
+    // 2. Assign 8-byte [rbp - offset] slots for every variable/temp + buffers for local arrays
+    unordered_map<string, int> varOffset;
+    unordered_map<string, int> localArrayBufferOffset;
+    int currentOffset = 0;
+
+    for (const string& v : allVars) {
+        currentOffset += 8;
+        varOffset[v] = currentOffset;
+    }
+
+    for (const string& arr : arrayVars) {
+        if (!paramSet.count(arr)) {
+            currentOffset += 1024; // Reserve space for local 1D array
+            localArrayBufferOffset[arr] = currentOffset;
+        }
+    }
+
+    // Reserve 32 bytes of Win64 shadow space + 32 bytes for extra call arguments, aligned to 16 bytes
+    int frameSize = ((currentOffset + 64 + 15) / 16) * 16;
+
+    // 3. Emit Function Prologue
+    emit(".globl " + funcName);
+    emit(funcName + ":");
+    emit("    push rbp");
+    emit("    mov rbp, rsp");
+    emit("    sub rsp, " + to_string(frameSize));
+
+    // Spill incoming Win64 parameters (rcx, rdx, r8, r9, then stack [rbp + 48]...)
+    const string reg64[4] = {"rcx", "rdx", "r8", "r9"};
+    const string reg32[4] = {"ecx", "edx", "r8d", "r9d"};
+    for (size_t i = 0; i < params.size(); i++) {
+        int off = varOffset[params[i]];
+        if (i < 4) {
+            if (arrayVars.count(params[i])) {
+                emit("    mov qword ptr [rbp - " + to_string(off) + "], " + reg64[i]);
+            } else {
+                emit("    mov dword ptr [rbp - " + to_string(off) + "], " + reg32[i]);
+            }
+        } else {
+            int callerStackOff = 48 + static_cast<int>(i - 4) * 8;
+            emit("    mov rax, qword ptr [rbp + " + to_string(callerStackOff) + "]");
+            emit("    mov qword ptr [rbp - " + to_string(off) + "], rax");
+        }
+    }
+
+    // Initialize local array base pointers
+    for (const auto& entry : localArrayBufferOffset) {
+        int ptrOff = varOffset[entry.first];
+        int bufOff = entry.second;
+        emit("    lea rax, [rbp - " + to_string(bufOff) + "]");
+        emit("    mov qword ptr [rbp - " + to_string(ptrOff) + "], rax");
+    }
+
+    auto loadInt32 = [&](const string& op, const string& reg) {
+        int val = 0;
+        if (isIntLiteral(op, val)) {
+            emit("    mov " + reg + ", " + to_string(val));
+        } else {
+            emit("    mov " + reg + ", dword ptr [rbp - " + to_string(varOffset[op]) + "]");
+        }
+    };
+
+    vector<string> pendingCallArgs;
+    string endLabel = ".L_" + funcName + "_end";
+
+    // 4. Translate TAC Instructions into x86-64 Assembly
+    for (size_t i = 0; i < funcInstrs.size(); i++) {
+        const TACInstr& ins = funcInstrs[i];
+
+        if (ins.op == IR_FUNC_BEGIN || ins.op == IR_FUNC_END) continue;
+
+        if (ins.op == IR_LABEL) {
+            emit("." + ins.result + ":");
+            continue;
+        }
+
+        if (ins.op == IR_GOTO) {
+            emit("    jmp ." + ins.result);
+            continue;
+        }
+
+        // Peephole: Fuse relational comparison directly with following ifFalse jump
+        if ((ins.op >= IR_LT && ins.op <= IR_NEQ) &&
+            i + 1 < funcInstrs.size() &&
+            funcInstrs[i + 1].op == IR_IF_FALSE &&
+            funcInstrs[i + 1].arg1 == ins.result) {
+
+            loadInt32(ins.arg1, "eax");
+            loadInt32(ins.arg2, "ecx");
+            emit("    cmp eax, ecx");
+
+            string target = "." + funcInstrs[i + 1].result;
+            if (ins.op == IR_LT)  emit("    jge " + target);
+            if (ins.op == IR_LTE) emit("    jg " + target);
+            if (ins.op == IR_GT)  emit("    jle " + target);
+            if (ins.op == IR_GTE) emit("    jl " + target);
+            if (ins.op == IR_EQ)  emit("    jne " + target);
+            if (ins.op == IR_NEQ) emit("    je " + target);
+            i++;
+            continue;
+        }
+
+        if (ins.op == IR_IF_FALSE) {
+            loadInt32(ins.arg1, "eax");
+            emit("    cmp eax, 0");
+            emit("    je ." + ins.result);
+            continue;
+        }
+
+        if (ins.op == IR_ASSIGN) {
+            loadInt32(ins.arg1, "eax");
+            emit("    mov dword ptr [rbp - " + to_string(varOffset[ins.result]) + "], eax");
+            continue;
+        }
+
+        if (ins.op == IR_NEG) {
+            loadInt32(ins.arg1, "eax");
+            emit("    neg eax");
+            emit("    mov dword ptr [rbp - " + to_string(varOffset[ins.result]) + "], eax");
+            continue;
+        }
+
+        if (ins.op == IR_ADD || ins.op == IR_SUB || ins.op == IR_MUL || ins.op == IR_DIV) {
+            int immB = 0, shift = 0;
+            // Peephole strength reduction: power-of-2 multiply -> shl
+            if (ins.op == IR_MUL && isIntLiteral(ins.arg2, immB) && isPowerOfTwo(immB, shift)) {
+                loadInt32(ins.arg1, "eax");
+                emit("    shl eax, " + to_string(shift));
+                emit("    mov dword ptr [rbp - " + to_string(varOffset[ins.result]) + "], eax");
+                continue;
+            }
+
+            loadInt32(ins.arg1, "eax");
+            loadInt32(ins.arg2, "ecx");
+            if (ins.op == IR_ADD) emit("    add eax, ecx");
+            if (ins.op == IR_SUB) emit("    sub eax, ecx");
+            if (ins.op == IR_MUL) emit("    imul eax, ecx");
+            if (ins.op == IR_DIV) {
+                emit("    cdq");
+                emit("    idiv ecx");
+            }
+            emit("    mov dword ptr [rbp - " + to_string(varOffset[ins.result]) + "], eax");
+            continue;
+        }
+
+        if (ins.op >= IR_LT && ins.op <= IR_NEQ) {
+            loadInt32(ins.arg1, "eax");
+            loadInt32(ins.arg2, "ecx");
+            emit("    cmp eax, ecx");
+            if (ins.op == IR_LT)  emit("    setl al");
+            if (ins.op == IR_LTE) emit("    setle al");
+            if (ins.op == IR_GT)  emit("    setg al");
+            if (ins.op == IR_GTE) emit("    setge al");
+            if (ins.op == IR_EQ)  emit("    sete al");
+            if (ins.op == IR_NEQ) emit("    setne al");
+            emit("    movzx eax, al");
+            emit("    mov dword ptr [rbp - " + to_string(varOffset[ins.result]) + "], eax");
+            continue;
+        }
+
+        if (ins.op == IR_ARRAY_LOAD) {
+            emit("    mov rbx, qword ptr [rbp - " + to_string(varOffset[ins.arg1]) + "]");
+            loadInt32(ins.arg2, "ecx");
+            emit("    movsxd rcx, ecx");
+            emit("    mov eax, dword ptr [rbx + rcx]");
+            emit("    mov dword ptr [rbp - " + to_string(varOffset[ins.result]) + "], eax");
+            continue;
+        }
+
+        if (ins.op == IR_ARRAY_STORE) {
+            emit("    mov rbx, qword ptr [rbp - " + to_string(varOffset[ins.result]) + "]");
+            loadInt32(ins.arg1, "ecx");
+            emit("    movsxd rcx, ecx");
+            loadInt32(ins.arg2, "eax");
+            emit("    mov dword ptr [rbx + rcx], eax");
+            continue;
+        }
+
+        if (ins.op == IR_PARAM) {
+            string arg = !ins.arg1.empty() ? ins.arg1 : ins.result;
+            pendingCallArgs.push_back(arg);
+            continue;
+        }
+
+        if (ins.op == IR_CALL) {
+            for (size_t a = 0; a < pendingCallArgs.size(); a++) {
+                const string& arg = pendingCallArgs[a];
+                if (a < 4) {
+                    if (arrayVars.count(arg)) {
+                        emit("    mov " + reg64[a] + ", qword ptr [rbp - " + to_string(varOffset[arg]) + "]");
+                    } else {
+                        loadInt32(arg, reg32[a]);
+                    }
+                } else {
+                    int stackSlot = 32 + static_cast<int>(a - 4) * 8;
+                    if (arrayVars.count(arg)) {
+                        emit("    mov rax, qword ptr [rbp - " + to_string(varOffset[arg]) + "]");
+                    } else {
+                        loadInt32(arg, "eax");
+                    }
+                    emit("    mov qword ptr [rsp + " + to_string(stackSlot) + "], rax");
+                }
+            }
+            pendingCallArgs.clear();
+            emit("    call " + ins.arg1);
+            if (!ins.result.empty()) {
+                emit("    mov dword ptr [rbp - " + to_string(varOffset[ins.result]) + "], eax");
+            }
+            continue;
+        }
+
+        if (ins.op == IR_RETURN) {
+            if (!ins.arg1.empty()) {
+                loadInt32(ins.arg1, "eax");
+            } else {
+                emit("    xor eax, eax");
+            }
+            emit("    jmp " + endLabel);
+            continue;
+        }
+    }
+
+    // 5. Emit Function Epilogue
+    emit(endLabel + ":");
+    emit("    mov rsp, rbp");
+    emit("    pop rbp");
+    emit("    ret");
+    emit("");
+}
+
+void CodeGenerator::generate(ASTNode* /*root*/, const IRModule& ir) {
+    asmLines.clear();
+    emit(".intel_syntax noprefix");
+    emit(".text");
+    emit("");
+
+    const vector<TACInstr>& allInstrs = ir.getInstructions();
+    vector<TACInstr> currentFunc;
+
+    for (const TACInstr& ins : allInstrs) {
+        if (ins.op == IR_FUNC_BEGIN) {
+            currentFunc.clear();
+            currentFunc.push_back(ins);
+        } else if (ins.op == IR_FUNC_END) {
+            currentFunc.push_back(ins);
+            generateFunction(currentFunc);
+            currentFunc.clear();
+        } else if (!currentFunc.empty()) {
+            currentFunc.push_back(ins);
+        }
+    }
 }
 
 bool CodeGenerator::writeAsmToFile(const string& outputPath) const {
     ofstream out(outputPath);
     if (!out.is_open()) return false;
-
     for (const string& line : asmLines) {
         out << line << "\n";
     }
