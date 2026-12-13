@@ -1,4 +1,5 @@
 #include "../include/linker.h"
+#include <algorithm>
 #include <cstdlib>
 #include <iostream>
 
@@ -32,7 +33,9 @@ bool Linker::buildExecutable(const string& asmPath, const string& objPath, const
 
 int Linker::runExecutable(const string& exePath) {
 #ifdef _WIN32
-    string cmd = "\"" + exePath + "\"";
+    string winPath = exePath;
+    replace(winPath.begin(), winPath.end(), '/', '\\');
+    string cmd = ".\\" + winPath;
     return system(cmd.c_str());
 #else
     string cmd = "./\"" + exePath + "\"";
